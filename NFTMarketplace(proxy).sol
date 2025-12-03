@@ -2,6 +2,7 @@
 pragma solidity ^0.8.20;
 
 import "@openzeppelin/contracts/token/ERC721/IERC721.sol";
+import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts-upgradeable/security/ReentrancyGuardUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/utils/math/MathUpgradeable.sol";
@@ -17,6 +18,7 @@ contract NFTMarketplace is
 {
     // State variables
     IERC721 public nftCollection;
+    IERC20 public weth; // WETH token address
     uint256 public platformFee; // 2.5% fee (based on 10000)
     
     /// @custom:oz-upgrades-unsafe-allow constructor
@@ -24,9 +26,11 @@ contract NFTMarketplace is
         _disableInitializers();
     }
 
-    function initialize(address _nftCollection,address _owner) public initializer {
+    function initialize(address _nftCollection, address _weth, address _owner) public initializer {
         require(_nftCollection != address(0), "Invalid NFT collection address");
+        require(_weth != address(0), "Invalid WETH address");
         nftCollection = IERC721(_nftCollection);
+        weth = IERC20(_weth);
         platformFee = 250; // 2.5% fee (based on 10000)
         
         __ReentrancyGuard_init();
@@ -102,27 +106,22 @@ contract NFTMarketplace is
         emit NFTUnlisted(tokenId, msg.sender);
     }
 
-    // Make an offer for an NFT
-    function makeOffer(uint256 tokenId, uint256 expirationTime) external payable {
-        require(msg.value > 0, "Offer amount must be greater than zero");
+    // Make an offer for an NFT using WETH
+    function makeOffer(uint256 tokenId, uint256 amount, uint256 expirationTime) external {
+        require(amount > 0, "Offer amount must be greater than zero");
         require(expirationTime > block.timestamp, "Expiration must be in the future");
         require(nftCollection.ownerOf(tokenId) != msg.sender, "Cannot make offer on your own NFT");
-        
-        // If there's an existing offer from this address, refund it first
-        Offer memory existingOffer = offers[tokenId][msg.sender];
-        if (existingOffer.isActive) {
-            (bool refundSuccess, ) = payable(msg.sender).call{value: existingOffer.amount}("");
-            require(refundSuccess, "Failed to refund existing offer");
-        }
-        
+        require(weth.allowance(msg.sender, address(this)) >= amount, "Insufficient WETH allowance");
+        require(weth.balanceOf(msg.sender) >= amount, "Insufficient WETH balance");
+
         offers[tokenId][msg.sender] = Offer({
             offerer: msg.sender,
-            amount: msg.value,
+            amount: amount,
             expirationTime: expirationTime,
             isActive: true
         });
         
-        emit OfferCreated(tokenId, msg.sender, msg.value, expirationTime);
+        emit OfferCreated(tokenId, msg.sender, amount, expirationTime);
     }
 
     // Cancel an offer
@@ -130,18 +129,19 @@ contract NFTMarketplace is
         Offer memory offer = offers[tokenId][msg.sender];
         require(offer.isActive, "No active offer found");
         require(offer.offerer == msg.sender, "Not the offerer");
-        
+
         delete offers[tokenId][msg.sender];
-        (bool success, ) = payable(msg.sender).call{value: offer.amount}("");
-        require(success, "Failed to refund offer amount");
+        
         emit OfferCanceled(tokenId, msg.sender);
     }
 
-    // Buy NFT
-    function buyNFT(uint256 tokenId) external payable nonReentrant {
+    // Buy NFT using WETH
+    function buyNFT(uint256 tokenId) external nonReentrant {
         Listing memory listing = listings[tokenId];
         require(listing.isActive, "NFT not listed for sale");
-        require(msg.value >= listing.price, "Insufficient payment");
+        
+        // Transfer WETH from buyer to contract
+        require(weth.transferFrom(msg.sender, address(this), listing.price), "WETH transfer failed");
         
         // Calculate platform fee
         uint256 platformFeeAmount = (listing.price * platformFee) / 10000;
@@ -157,31 +157,16 @@ contract NFTMarketplace is
         nftCollection.transferFrom(listing.seller, msg.sender, tokenId);
         
         // Transfer platform fee
-        (bool feeSuccess, ) = payable(owner()).call{value: platformFeeAmount}("");
-        require(feeSuccess, "Fee transfer failed");
+        require(weth.transfer(owner(), platformFeeAmount), "Fee transfer failed");
         
         // Transfer royalty
         if (royaltyAmount > 0) {
-            (bool royaltySuccess, ) = payable(royaltyReceiver).call{value: royaltyAmount}("");
-            require(royaltySuccess, "Royalty transfer failed");
+            require(weth.transfer(royaltyReceiver, royaltyAmount), "Royalty transfer failed");
         }
         
         // Transfer remaining amount to seller
-        (bool sellerSuccess, ) = payable(listing.seller).call{value: sellerAmount}("");
-        require(sellerSuccess, "Seller transfer failed");
+        require(weth.transfer(listing.seller, sellerAmount), "Seller transfer failed");
         
-        // Refund excess payment
-        if (msg.value > listing.price) {
-            (bool refundSuccess, ) = payable(msg.sender).call{value: msg.value - listing.price}("");
-            require(refundSuccess, "Refund transfer failed");
-        }
-
-        // If there's an existing offer from this address, refund it first
-        Offer memory existingOffer = offers[tokenId][msg.sender];
-        if (existingOffer.isActive) {
-            (bool refundSuccess, ) = payable(msg.sender).call{value: existingOffer.amount}("");
-            require(refundSuccess, "Failed to refund existing offer");
-        }
         // Remove listing
         delete listings[tokenId];
         delete offers[tokenId][msg.sender];
@@ -197,6 +182,9 @@ contract NFTMarketplace is
         require(offer.isActive, "No active offer found");
         require(block.timestamp <= offer.expirationTime, "Offer expired");
         
+        // Transfer WETH first to ensure atomicity
+        require(weth.transferFrom(offerer, address(this), offer.amount), "WETH transfer failed");
+        
         // Calculate fees
         uint256 platformFeeAmount = (offer.amount * platformFee) / 10000;
         
@@ -211,18 +199,15 @@ contract NFTMarketplace is
         nftCollection.transferFrom(msg.sender, offer.offerer, tokenId);
         
         // Transfer platform fee
-        (bool feeSuccess, ) = payable(owner()).call{value: platformFeeAmount}("");
-        require(feeSuccess, "Fee transfer failed");
+        require(weth.transfer(owner(), platformFeeAmount), "Fee transfer failed");
         
         // Transfer royalty
         if (royaltyAmount > 0) {
-            (bool royaltySuccess, ) = payable(royaltyReceiver).call{value: royaltyAmount}("");
-            require(royaltySuccess, "Royalty transfer failed");
+            require(weth.transfer(royaltyReceiver, royaltyAmount), "Royalty transfer failed");
         }
         
         // Transfer remaining amount to seller
-        (bool sellerSuccess, ) = payable(msg.sender).call{value: sellerAmount}("");
-        require(sellerSuccess, "Seller transfer failed");
+        require(weth.transfer(msg.sender, sellerAmount), "Seller transfer failed");
         
         // Remove offer
         delete offers[tokenId][offerer];
@@ -231,11 +216,28 @@ contract NFTMarketplace is
         emit OfferAccepted(tokenId, offerer, msg.sender, offer.amount);
     }
     
+    // Add function to clean up expired offers
+    function cancelExpiredOffer(uint256 tokenId, address offerer) external {
+        Offer memory offer = offers[tokenId][offerer];
+        require(offer.isActive, "No active offer found");
+        require(block.timestamp > offer.expirationTime, "Offer not expired");
+        
+        delete offers[tokenId][offerer];
+        emit OfferCanceled(tokenId, offerer);
+    }
+
     // Update platform fee (only owner)
     function updatePlatformFee(uint256 newFee) external onlyOwner {
         require(newFee <= 1000, "Fee too high"); // Max 10%
         platformFee = newFee;
         emit PlatformFeeUpdated(newFee);
+    }
+    
+    // Emergency function to withdraw stuck WETH (only owner)
+    function emergencyWithdrawWETH() external onlyOwner {
+        uint256 balance = weth.balanceOf(address(this));
+        require(balance > 0, "No WETH to withdraw");
+        require(weth.transfer(owner(), balance), "WETH transfer failed");
     }
     
     // View functions
